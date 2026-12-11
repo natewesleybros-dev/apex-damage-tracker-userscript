@@ -1,5 +1,4 @@
 
-
 (() => {
   'use strict';
   if (window.__apexDamageTrackerV13) return;
@@ -66,6 +65,22 @@
   const recentSpawnReports = new Map();
   const recentChatReports = new Map();
   let lastReportedShopRotation = null;
+  // Proof-of-real-connection fields attached to every report: a random id for this page load,
+  // plus a counter that only ever goes up as real packets actually arrive from the game socket.
+  // The server rejects a report whose seq doesn't strictly increase for its sessionId, so someone
+  // who just copies a captured request and replays it (the "over and over" pattern) gets refused
+  // after the first try, instead of spamming fake alerts indefinitely.
+  const reporterSessionId = (self.crypto && typeof self.crypto.randomUUID === 'function')
+    ? self.crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  let packetsProcessed = 0;
+  const reportAuth = () => ({ sessionId: reporterSessionId, seq: packetsProcessed });
+  // When the socket (re)connects, the server sometimes replays a short backlog of recent system
+  // and chat messages; treating those as fresh live events is what produced "fake" repeated spawn
+  // alerts and stale-looking chat. Chat/spawn detection is skipped for a few seconds right after
+  // each (re)connect so that burst never gets reported as if it just happened.
+  const CHAT_BACKLOG_GRACE_MS = 5000;
+  let connectedAt = 0;
   const accountKills = new Map();
   const accountInventory = new Map();
   const accountSkills = new Array(13).fill(-1);
@@ -260,6 +275,7 @@
         eventId: String(spawn.id),
         tier,
         reporterName,
+        ...reportAuth(),
       }),
     }).then((response) => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -556,7 +572,7 @@
     fetch(SHOP_REPORT_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rotation, offers, reporterName }),
+      body: JSON.stringify({ rotation, offers, reporterName, ...reportAuth() }),
     }).then((response) => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
     }).catch((error) => {
@@ -812,7 +828,7 @@
     fetch(CHAT_REPORT_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel, author: authorName, text, reporterName }),
+      body: JSON.stringify({ channel, author: authorName, text, reporterName, ...reportAuth() }),
     }).then((response) => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
     }).catch((error) => {
@@ -826,6 +842,10 @@
     const message = reader.str();
     reader.u32();
     if (!reader.ok) return;
+    // Skip anything that arrives in the first few seconds after a (re)connect: that's when the
+    // server tends to replay a backlog of older system/chat lines, which otherwise show up as
+    // fake duplicate spawn alerts and stale-looking chat.
+    if (Date.now() - connectedAt < CHAT_BACKLOG_GRACE_MS) return;
 
     if (channel !== CHAT_SYSTEM_CHANNEL) {
       // Game and Guild chat (whichever numeric channel those turn out to be) are relayed as
@@ -849,6 +869,9 @@
 
   function handlePacket(packet) {
     if (!packet.length) return;
+    // Counts every real packet actually decoded from the game connection; reports include this
+    // value so the server can tell a live report apart from a replayed/forged one (see reportAuth).
+    packetsProcessed += 1;
     if (packet[0] === MSG_SNAPSHOT) { const reader = new Reader(packet); reader.u8(); onSnapshot(reader); }
     else if (packet[0] === MSG_CHAT && (Number(protocol) || Number(gameHello?.protocol) || 0) >= 113) {
       const reader = new Reader(packet);
@@ -865,6 +888,7 @@
       mobs.clear();
       collectedDrops.clear();
       lastTick = 0;
+      connectedAt = Date.now();
     }
   }
 
@@ -934,6 +958,7 @@
             const socket = Reflect.construct(target, args, newTarget);
             mobs.clear();
             lastTick = 0;
+            connectedAt = Date.now();
             tapSocket(socket);
             return socket;
           },
@@ -963,6 +988,7 @@
             } catch (_) {}
             mobs.clear();
             lastTick = 0;
+            connectedAt = Date.now();
             return instance;
           },
         });
